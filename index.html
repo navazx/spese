@@ -135,6 +135,13 @@ td input{width:96px;padding:5px 8px;border:1px solid var(--line);border-radius:6
 td input.sm{width:64px}
 .buy{color:var(--pos);font-weight:600}
 .sell{color:var(--neg);font-weight:600}
+.avviso{display:flex;width:100%;align-items:center;justify-content:space-between;gap:12px;background:var(--warn-bg);color:var(--warn);border:0;padding:12px 14px;border-radius:10px;font:inherit;font-size:14px;font-weight:600;text-align:left;cursor:pointer}
+.avviso[hidden]{display:none}
+.tabbar button.notifica .ic{position:relative}
+.tabbar button.notifica .ic::after{content:"";position:absolute;top:2px;right:10px;width:9px;height:9px;border-radius:50%;background:var(--neg);box-shadow:0 0 0 2px var(--surface)}
+.rp-msg{font-size:15px;margin:0 0 12px}
+.rp-msg.warn{color:var(--warn)}
+.rp-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:14px}
 .warnbar{background:var(--warn-bg);color:var(--warn);padding:10px 14px;border-radius:8px;font-size:14px;font-weight:500}
 .foot{font-size:12px;color:var(--muted);display:flex;flex-direction:column;gap:4px;max-width:80ch}
 .toast{position:fixed;z-index:40;left:50%;bottom:calc(var(--tab-h) + 24px + env(safe-area-inset-bottom,0px));transform:translateX(-50%);background:var(--ink);color:var(--bg);padding:8px 16px;border-radius:8px;font-size:14px;font-weight:600;max-width:calc(100vw - 32px);text-align:center}
@@ -453,6 +460,7 @@ html{touch-action:pan-x pan-y;-webkit-text-size-adjust:100%;text-size-adjust:100
 </nav>
 
 <div class="wrap">
+  <button type="button" class="avviso" id="avviso-replay" hidden></button>
   <div class="panel cl-vuoto" id="cl-vuoto" hidden>
     <h2>Il tuo account è vuoto</h2>
     <p class="note">Importa il file di backup per ritrovare portafoglio, mutuo, FIRE e lo storico delle spese. Il primo è <b>dati-iniziali.json</b>, nella cartella backup sul computer: importalo dal PC.</p>
@@ -1082,6 +1090,185 @@ const fuoriSoglia = (r, cfg) => {
 };
 const sogliaRelDi = cfg => cfg.sogliaRel == null ? 25 : (+cfg.sogliaRel || 0);
 
+// ---- piano di accumulo (Fineco Replay) ----
+// config.replay = {importo, ogniMesi, prossima:"AAAA-MM-GG", ids:[...], quote:{id:n} comprate col piano, pesi:{id:%} impostati in Replay}
+let regReplay = {};   // valori scritti nel modulo di registrazione della rata, finché non si salva
+const oggiISO = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`; };
+function aggiungiMesi(iso, m){
+  const [y, mo, g] = iso.split("-").map(Number);
+  const d = new Date(Date.UTC(y, mo - 1 + m, 1));
+  const ultimo = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 0)).getUTCDate();
+  return `${d.getUTCFullYear()}-${String(d.getUTCMonth()+1).padStart(2,"0")}-${String(Math.min(g, ultimo)).padStart(2,"0")}`;
+}
+const dataRata = iso => new Date(iso + "T12:00:00").toLocaleDateString("it-IT", {day:"numeric", month:"long", year:"numeric"});
+const giorniA = iso => Math.round((new Date(iso + "T12:00:00") - new Date(oggiISO() + "T12:00:00")) / 864e5);
+// commissione Replay per rata eseguita, secondo quanti strumenti compra (foglio informativo Fineco)
+const commReplay = n => n <= 0 ? 0 : n === 1 ? 2.95 : n === 2 ? 5.90 : n <= 4 ? 6.95 : n === 5 ? 9.90 : 12.85;
+function replayDi(cfg){
+  const rp = cfg.replay;
+  if (!rp || !/^\d{4}-\d\d-\d\d$/.test(rp.prossima || "")) return null;
+  const ids = (rp.ids || []).filter(id=>cfg.strumenti.some(s=>s.id===id));
+  return ids.length && +rp.importo > 0 ? {...rp, ids, ogniMesi: Math.max(1, +rp.ogniMesi || 3), quote: rp.quote || {}, pesi: rp.pesi || {}} : null;
+}
+// come compra Replay: porta il SUO portafoglio (solo le quote comprate col piano) verso i pesi, solo acquisti, quote intere
+function simulaReplay(rp, pesi, prezzo){
+  const ids = rp.ids, C = +rp.importo;
+  const R = Object.fromEntries(ids.map(id=>[id, (+rp.quote[id] || 0) * prezzo(id)]));
+  const RT = ids.reduce((a,id)=>a+R[id], 0) + C;
+  const sp = ids.reduce((a,id)=>a+(+pesi[id] || 0), 0) || 1;
+  const gap = Object.fromEntries(ids.map(id=>[id, Math.max(0, (+pesi[id] || 0)/sp*RT - R[id])]));
+  const sg = ids.reduce((a,id)=>a+gap[id], 0);
+  return Object.fromEntries(ids.map(id=>{
+    const e = sg >= C ? (sg ? C*gap[id]/sg : 0) : gap[id] + (C - sg)*(+pesi[id] || 0)/sp;
+    return [id, prezzo(id) > 0 ? Math.floor(e/prezzo(id)) : 0];
+  }));
+}
+// dove dovrebbe andare la rata guardando tutto il portafoglio: prima a chi è sotto target, il resto secondo i target;
+// uno strumento che riceverebbe meno di una quota esce e i soldi vanno agli altri
+function acquistoIdeale(c, rp){
+  const rows = c.rows.filter(r=>rp.ids.includes(r.id));
+  const C = +rp.importo, T2 = c.tot + C;
+  let attivi = rows.slice();
+  for (;;){
+    const def = attivi.map(r=>Math.max(0, r.target/100*T2 - r.valore));
+    const sum = def.reduce((a,b)=>a+b, 0), st = attivi.reduce((a,r)=>a+(+r.target || 0), 0) || 1;
+    const al = sum >= C ? def.map(d=>sum ? C*d/sum : 0) : def.map((d,i)=>d + (C - sum)*(+attivi[i].target || 0)/st);
+    const piccolo = attivi.map((r,i)=>[r, al[i]]).filter(([r,a])=>a > 0 && a < r.prezzo).sort((x,y)=>x[1]-y[1])[0];
+    if (piccolo && attivi.length > 1){ attivi = attivi.filter(r=>r !== piccolo[0]); continue; }
+    return Object.fromEntries(rows.map(r=>{ const i = attivi.indexOf(r); return [r.id, i < 0 ? 0 : al[i]]; }));
+  }
+}
+function arrotonda100(v){
+  const ids = Object.keys(v), s = ids.reduce((a,id)=>a+v[id], 0) || 1;
+  const raw = ids.map(id=>v[id]/s*100), fl = raw.map(Math.floor);
+  let resto = 100 - fl.reduce((a,b)=>a+b, 0);
+  raw.map((x,i)=>[x - fl[i], i]).sort((a,b)=>b[0]-a[0]).forEach(([,i])=>{ if (resto > 0){ fl[i]++; resto--; } });
+  return Object.fromEntries(ids.map((id,i)=>[id, fl[i]]));
+}
+// i pesi da avere in Replay per la prossima rata: se quelli impostati comprano già quasi come serve, restano
+function consiglioReplay(c, rp){
+  const prezzo = id => c.rows.find(r=>r.id===id)?.prezzo || 0;
+  const ideale = acquistoIdeale(c, rp);
+  const prova = pesi => { const q = simulaReplay(rp, pesi, prezzo); return {pesi, q, err: rp.ids.reduce((a,id)=>a+Math.abs(q[id]*prezzo(id) - ideale[id]), 0)/2}; };
+  const toll = Math.max(0.1*rp.importo, ...rp.ids.map(prezzo));
+  const pieni = Object.fromEntries(rp.ids.map(id=>[id, +rp.pesi[id] || 0]));
+  const attuali = prova(pieni);
+  if (Object.values(pieni).some(v=>v > 0) && attuali.err <= toll) return {...attuali, cambia:false, ideale, prezzo};
+  const semplici = prova(arrotonda100(Object.fromEntries(rp.ids.map(id=>[id, ideale[id]]))));
+  const compensati = prova(arrotonda100(Object.fromEntries(rp.ids.map(id=>[id, (+rp.quote[id] || 0)*prezzo(id) + ideale[id]]))));
+  const best = semplici.err <= Math.max(toll, compensati.err) ? semplici : compensati;
+  return {...best, cambia:true, ideale, prezzo};
+}
+// cosa scrivere nel modulo della rata: quote stimate da Replay e prezzo di oggi, finché non si correggono
+function datiRata(c, rp){
+  const k = consiglioReplay(c, rp);
+  const stima = simulaReplay(rp, Object.fromEntries(rp.ids.map(id=>[id, +rp.pesi[id] || 0])), k.prezzo);
+  const righe = rp.ids.map(id=>({id, q: regReplay["q-"+id] ?? stima[id] ?? 0, p: regReplay["p-"+id] ?? Math.round(k.prezzo(id)*1000)/1000}));
+  const comm = regReplay.comm ?? commReplay(righe.filter(x=>+x.q > 0).length);
+  return {righe, comm};
+}
+function statoReplay(cfg, c){
+  const rp = replayDi(cfg); if (!rp) return null;
+  const g = giorniA(rp.prossima);
+  if (g <= 0) return {rp, g, registra:true};
+  const k = consiglioReplay(c, rp);
+  return {rp, g, k, registra:false};
+}
+function htmlReplay(cfg, c){
+  const nomeDi = id => { const s = cfg.strumenti.find(s=>s.id===id); return s ? (s.ticker || shortName(s.nome)) : id; };
+  if (draft){
+    const rp = draft.replay;
+    return `<section id="replay"><div class="sec-head"><h2>Piano di accumulo</h2></div><div class="panel">${!rp
+      ? `<button class="btn" id="btn-rp-aggiungi" type="button">Aggiungi un piano di accumulo</button>`
+      : `<div class="rb-controls">
+          <label class="field" for="rp-importo">Rata <input id="rp-importo" data-rp="importo" type="number" min="0" step="100" value="${+rp.importo || 0}"> €</label>
+          <label class="field" for="rp-ogni">ogni <input id="rp-ogni" data-rp="ogniMesi" style="width:64px" type="number" min="1" max="12" step="1" value="${+rp.ogniMesi || 3}"> mesi</label>
+          <label class="field" for="rp-prossima">prossima rata <input id="rp-prossima" data-rp="prossima" style="width:160px" type="date" value="${esc(rp.prossima || "")}"></label>
+          <button class="btn" id="btn-rp-togli" type="button">Togli il piano</button>
+        </div>
+        <div class="tbl-wrap"><table><thead><tr><th>Strumento</th><th>Nel piano</th><th>Quote nel piano</th><th>Peso in Replay %</th></tr></thead><tbody>
+        ${cfg.strumenti.map(s=>`<tr><td><span class="tn"><span class="sw" style="background:${colorOf(s,cfg)}"></span>${esc(s.ticker || shortName(s.nome))}</span></td>
+          <td><input id="rpi-${s.id}" data-rpi="${s.id}" type="checkbox" style="width:auto" ${(rp.ids || []).includes(s.id) ? "checked" : ""}></td>
+          <td><input id="rpq-${s.id}" class="sm" data-rpq="${s.id}" type="number" min="0" step="1" value="${+(rp.quote || {})[s.id] || 0}"></td>
+          <td><input id="rpp-${s.id}" class="sm" data-rpp="${s.id}" type="number" min="0" max="100" step="1" value="${+(rp.pesi || {})[s.id] || 0}"></td></tr>`).join("")}
+        </tbody></table></div>
+        <p class="note">Quote nel piano: quelle comprate con Replay, perché Fineco calcola i pesi solo su quelle. Peso in Replay: quello che hai impostato adesso.</p>`}
+      </div></section>`;
+  }
+  const st = statoReplay(cfg, c); if (!st) return "";
+  const {rp} = st;
+  const testa = `<div class="sec-head"><h2>Piano di accumulo</h2><span class="note">${eur0.format(rp.importo)} ogni ${rp.ogniMesi} mesi · prossima rata ${dataRata(rp.prossima)}</span></div>`;
+  if (st.registra){
+    const d = datiRata(c, rp);
+    return `<section id="replay">${testa}<div class="panel">
+      <p class="rp-msg warn"><b>Rata del ${dataRata(rp.prossima)}: segna le quote comprate.</b></p>
+      <div class="tbl-wrap"><table><thead><tr><th>Strumento</th><th>Quote comprate</th><th>Prezzo pagato</th><th>Totale</th></tr></thead><tbody>
+      ${d.righe.map(x=>`<tr><td><span class="tn">${esc(nomeDi(x.id))}</span></td>
+        <td><input id="rq-q-${x.id}" class="sm" data-rq="q-${x.id}" type="number" min="0" step="1" inputmode="numeric" value="${x.q}"></td>
+        <td><input id="rq-p-${x.id}" data-rq="p-${x.id}" type="number" min="0" step="0.001" inputmode="decimal" value="${x.p}"></td>
+        <td>${eur.format((+x.q || 0)*(+x.p || 0))}</td></tr>`).join("")}
+      </tbody></table></div>
+      <div class="rb-controls" style="margin-top:12px"><label class="field" for="rq-comm">Commissione <input id="rq-comm" data-rq="comm" type="number" min="0" step="0.01" value="${d.comm}"> €</label>
+        <span class="note">Quote e prezzi li trovi nell'eseguito su Fineco. La commissione entra nel prezzo medio degli strumenti comprati.</span></div>
+      <div class="rp-actions"><button class="btn primary" id="btn-rp-registra" type="button">Registra la rata</button><button class="btn" id="btn-rp-salta" type="button">Non è stata eseguita</button></div>
+    </div></section>`;
+  }
+  const k = st.k;
+  const quando = st.g === 1 ? "di domani" : `del ${dataRata(rp.prossima)}`;
+  return `<section id="replay">${testa}<div class="panel">
+    ${k.cambia
+      ? `<p class="rp-msg warn"><b>Prima della rata ${quando} cambia i pesi in Replay così:</b></p>`
+      : `<p class="rp-msg"><b>Per la rata ${quando} lascia i pesi che hai in Replay:</b></p>`}
+    <div class="tbl-wrap"><table><thead><tr><th>Strumento</th><th>${k.cambia ? "Peso da inserire" : "Peso in Replay"}</th><th>Comprerà circa</th><th></th></tr></thead><tbody>
+    ${rp.ids.map(id=>`<tr><td><span class="tn">${esc(nomeDi(id))}</span></td><td><b>${k.pesi[id]} %</b>${k.cambia ? ` <span class="muted">ora ${+rp.pesi[id] || 0} %</span>` : ""}</td>
+      <td>${k.q[id] ? `${k.q[id]} quote` : "—"}</td><td class="muted">${k.q[id] ? eur0.format(k.q[id]*k.prezzo(id)) : ""}</td></tr>`).join("")}
+    </tbody></table></div>
+    ${k.cambia ? `<div class="rp-actions"><button class="btn primary" id="btn-rp-impostati" type="button">Fatto, li ho inseriti in Replay</button></div>` : ""}
+    <p class="note" style="margin-top:12px">Calcolato perché la rata vada a chi è sotto target in tutto il portafoglio. Replay però ragiona solo sulle quote comprate col piano (${rp.ids.map(id=>`${esc(nomeDi(id))} ${+rp.quote[id] || 0}`).join(", ")}): prima di confermare controlla che la sua stima compri più o meno queste quote. Si aggiorna con i prezzi.</p>
+  </div></section>`;
+}
+function aggiornaAvvisoReplay(c){
+  const st = statoReplay(config, c);
+  let txt = "";
+  if (st?.registra) txt = `Piano di accumulo: segna le quote comprate con la rata del ${dataRata(st.rp.prossima)}`;
+  else if (st?.k?.cambia && st.g <= 10) txt = `Piano di accumulo: prima della rata del ${dataRata(st.rp.prossima)} cambia i pesi in Replay`;
+  const b = $("avviso-replay");
+  b.hidden = !txt; b.innerHTML = txt ? `<span>${esc(txt)}</span><span aria-hidden="true">›</span>` : "";
+  $("tab-portafoglio").classList.toggle("notifica", !!txt);
+}
+async function salvaConfig(nuovo, msg){
+  config = nuovo; regReplay = {};
+  render();
+  try{ localStorage.setItem("pf-config", JSON.stringify(config)); }catch(_){}
+  if (!db){ toast(msg + " su questo dispositivo"); return; }
+  try{ await db.doc("portafoglio/config").set({...config, modificato:new Date().toISOString()}); toast(msg); }
+  catch(err){ toast("Salvataggio non riuscito: riprova tra poco"); }
+}
+async function registraRata(salta){
+  const rp = replayDi(config); if (!rp) return;
+  const nuovo = clone(config), r2 = nuovo.replay;
+  r2.quote = {...(r2.quote || {})};
+  const voce = {data: rp.prossima};
+  if (salta) voce.saltata = true;
+  else {
+    const d = datiRata(compute(config), rp);
+    const righe = d.righe.map(x=>({id:x.id, q: Math.max(0, Math.round(+x.q || 0)), p: +x.p || 0})).filter(x=>x.q > 0 && x.p > 0);
+    if (!righe.length){ toast("Scrivi le quote comprate, oppure scegli «Non è stata eseguita»"); return; }
+    const tot = righe.reduce((a,x)=>a+x.q*x.p, 0), comm = Math.max(0, +d.comm || 0);
+    righe.forEach(x=>{
+      const s = nuovo.strumenti.find(s=>s.id===x.id);
+      const costo = (+s.quantita || 0)*(+s.pmc || 0) + x.q*x.p + comm*x.q*x.p/tot;
+      s.quantita = (+s.quantita || 0) + x.q;
+      s.pmc = Math.round(costo/s.quantita*1e5)/1e5;
+      r2.quote[x.id] = (+r2.quote[x.id] || 0) + x.q;
+    });
+    voce.quote = Object.fromEntries(righe.map(x=>[x.id, x.q])); voce.prezzi = Object.fromEntries(righe.map(x=>[x.id, x.p])); voce.comm = comm;
+  }
+  r2.storico = [...(r2.storico || []), voce].slice(-40);
+  r2.prossima = aggiungiMesi(rp.prossima, rp.ogniMesi);
+  await salvaConfig(nuovo, salta ? "Rata saltata" : "Rata registrata");
+}
+
 function render(){
   const cfg = draft || config;
   const c = compute(cfg);
@@ -1207,6 +1394,8 @@ function render(){
     </div>
   </section>
 
+  ${htmlReplay(cfg, c)}
+
   <section>
     <div class="sec-head">
       <h2>Per tornare al target</h2>
@@ -1248,6 +1437,7 @@ function render(){
     <span>I prezzi arrivano da Borsa Italiana con un aggiornamento automatico nei giorni di borsa (ultimo prezzo, ritardato). Target e ipotesi sono quelli impostati da te: i calcoli sono aritmetica e simulazioni, non previsioni né consulenza finanziaria.</span>
     <span>${db ? "Dati sincronizzati sul tuo account: li ritrovi su ogni dispositivo dopo l'accesso." : "Modifiche salvate solo su questo dispositivo."}</span>`;
 
+  aggiornaAvvisoReplay(draft ? compute(config) : c);
   lastTotal = c.tot;
   lastTargetMix = mixFromTargets(cfg);
   if (!$("fire-form").contains(document.activeElement)) syncForm();
@@ -3122,7 +3312,18 @@ const onAppClick = async e=>{
   else if (id==="btn-annulla"){ draft = null; if (draftPrezzi) prezzi = draftPrezzi; draftPrezzi=null; render(); }
   else if (id==="btn-salva"){ await salva(); }
   else if (id==="tab-versamento"||id==="tab-completo"){ mode = id==="tab-versamento"?"versamento":"completo"; render(); }
+  else if (id==="btn-rp-registra"){ await registraRata(false); }
+  else if (id==="btn-rp-salta"){ await registraRata(true); }
+  else if (id==="btn-rp-impostati"){
+    const rp = replayDi(config); if (!rp) return;
+    const k = consiglioReplay(compute(config), rp), nuovo = clone(config);
+    nuovo.replay.pesi = {...k.pesi};
+    await salvaConfig(nuovo, "Pesi di Replay aggiornati");
+  }
+  else if (id==="btn-rp-aggiungi" && draft){ draft.replay = {importo:1000, ogniMesi:3, prossima: aggiungiMesi(oggiISO(), 1), ids: draft.strumenti.map(s=>s.id), quote:{}, pesi:{}}; render(); }
+  else if (id==="btn-rp-togli" && draft){ delete draft.replay; render(); }
 };
+$("avviso-replay").addEventListener("click", ()=>{ vai("portafoglio", false); requestAnimationFrame(()=>document.getElementById("replay")?.scrollIntoView({behavior:"smooth", block:"start"})); });
 let inputT;
 const onAppInput = e=>{
   const el = e.target;
@@ -3132,8 +3333,17 @@ const onAppInput = e=>{
     clearTimeout(inputT); inputT = setTimeout(()=>{ rerenderKeepFocus(el.id); }, 250);
     return;
   }
+  if (el.dataset.rq){
+    regReplay[el.dataset.rq] = el.value;
+    clearTimeout(inputT); inputT = setTimeout(()=>rerenderKeepFocus(el.id), 600);
+    return;
+  }
   if (!draft) return;
-  if (el.id==="in-soglia"){ draft.soglia = +el.value || 0; }
+  if (el.dataset.rp && draft.replay){ draft.replay[el.dataset.rp] = el.dataset.rp === "prossima" ? el.value : (+el.value || 0); }
+  else if (el.dataset.rpq && draft.replay){ draft.replay.quote = {...(draft.replay.quote || {}), [el.dataset.rpq]: +el.value || 0}; }
+  else if (el.dataset.rpp && draft.replay){ draft.replay.pesi = {...(draft.replay.pesi || {}), [el.dataset.rpp]: +el.value || 0}; }
+  else if (el.dataset.rpi && draft.replay){ const on = new Set(draft.replay.ids || []); el.checked ? on.add(el.dataset.rpi) : on.delete(el.dataset.rpi); draft.replay.ids = draft.strumenti.map(s=>s.id).filter(i=>on.has(i)); }
+  else if (el.id==="in-soglia"){ draft.soglia = +el.value || 0; }
   else if (el.id==="in-soglia-rel"){ draft.sogliaRel = +el.value || 0; }
   else if (el.dataset.blocco != null){ impostaTargetBlocco(draft, +el.dataset.blocco, el.value===""? 0 : +el.value); }
   else if (el.dataset.k){
