@@ -932,7 +932,7 @@ html{touch-action:pan-x pan-y;-webkit-text-size-adjust:100%;text-size-adjust:100
 const DEFAULT_CONFIG = {
   soglia: 2,
   sogliaRel: 25,
-  blocchi: [{nome:"Azioni", ids:["swda","eimi"]}],
+  blocchi: [{nome:"Azioni", ids:["swda","eimi"], mercato:{swda:"world", eimi:"emimi"}}],
   strumenti: [
     {id:"swda", nome:"iShares Core MSCI World UCITS ETF USD (Acc)", isin:"IE00B4L5Y983", ticker:"SWDA", classe:"azioni", quantita:0, pmc:0, target:63},
     {id:"eimi", nome:"iShares Core MSCI EM IMI UCITS ETF USD (Acc)", isin:"IE00BKM4GZ66", ticker:"EIMI", classe:"azioni", quantita:0, pmc:0, target:8},
@@ -975,17 +975,34 @@ function colorOf(s){
 }
 
 // Blocchi: strumenti che seguono il mercato tra loro (SWDA + EIMI). Il blocco ha un solo target,
-// la somma dei target salvati dei suoi strumenti, e lo divide secondo il loro valore attuale:
-// così dentro il blocco non c'è mai niente da ribilanciare, solo il blocco rispetto al resto.
+// la somma dei target salvati dei suoi strumenti, e lo divide secondo il peso di mercato dei loro indici
+// (capitalizzazione MSCI World ed MSCI EM IMI dalle schede mensili, portata a oggi con i prezzi degli ETF).
+// Senza quel dato lo divide secondo il valore attuale, e dentro il blocco non c'è niente da ribilanciare.
 const blocchiDi = cfg => (cfg.blocchi ?? DEFAULT_CONFIG.blocchi)
   .map(b=>({...b, ids: b.ids.filter(id=>cfg.strumenti.some(s=>s.id===id))})).filter(b=>b.ids.length > 1);
 const valoreDi = s => (+s.quantita || 0) * (prezzi.prezzi[s.id] ?? s.pmc ?? 0);
+// quota di mercato di ogni strumento del blocco (0..1), o null se mancano i dati
+function quoteMercato(b){
+  const q = mercati?.quote, m = b.mercato;
+  if (!q || !m) return null;
+  const v = {};
+  for (const id of b.ids){
+    const k = m[id], cap = +q[k], p0 = +q.prezzi?.[id], p = +prezzi.prezzi[id];
+    if (!(cap > 0 && p0 > 0 && p > 0)) return null;
+    v[id] = cap * p / p0;
+  }
+  const tot = Object.values(v).reduce((a,x)=>a+x,0);
+  for (const id in v) v[id] /= tot;
+  return v;
+}
 function targetEffettivi(cfg){
   const t = {};
   cfg.strumenti.forEach(s=>{ t[s.id] = +s.target || 0; });
   blocchiDi(cfg).forEach(b=>{
     const ss = cfg.strumenti.filter(s=>b.ids.includes(s.id));
     const tb = ss.reduce((a,s)=>a+(+s.target||0),0);
+    const qm = quoteMercato(b);
+    if (qm) { ss.forEach(s=>{ t[s.id] = tb*qm[s.id]; }); return; }
     const vt = ss.reduce((a,s)=>a+valoreDi(s),0);
     if (vt > 0) ss.forEach(s=>{ t[s.id] = tb*valoreDi(s)/vt; });
   });
@@ -1018,11 +1035,13 @@ function compute(cfg){
   const gruppi = blocchi.map((b,bi)=>{
     const rs = rows.filter(r=>r.blocco === bi);
     const peso = rs.reduce((a,r)=>a+r.peso,0), target = rs.reduce((a,r)=>a+r.target,0), valore = rs.reduce((a,r)=>a+r.valore,0);
-    rs.forEach(r=>{ r.quotaBlocco = valore ? r.valore/valore*100 : 0; });
-    return {bi, nome:b.nome, ticker:rs.map(r=>r.ticker || shortName(r.nome)).join(" + "), classe:rs[0].classe, membri:rs, peso, target, valore, diff: peso-target, diffEur:(peso-target)/100*tot};
+    const qm = quoteMercato(b);
+    rs.forEach(r=>{ r.quotaBlocco = valore ? r.valore/valore*100 : 0; r.quotaMercato = qm ? qm[r.id]*100 : null; });
+    return {bi, mercato: !!qm, dataMercato: mercati?.quote?.data, nome:b.nome, ticker:rs.map(r=>r.ticker || shortName(r.nome)).join(" + "), classe:rs[0].classe, membri:rs, peso, target, valore, diff: peso-target, diffEur:(peso-target)/100*tot};
   });
-  // unità da controllare: gli strumenti fuori dai blocchi e i blocchi
-  const unita = [...rows.filter(r=>r.blocco == null), ...gruppi];
+  // unità da controllare: gli strumenti fuori dai blocchi e i blocchi; se il blocco segue il peso di mercato
+  // i suoi strumenti hanno un target vero e si controllano uno per uno
+  const unita = [...rows.filter(r=>r.blocco == null || gruppi[r.blocco].mercato), ...gruppi.filter(g=>!g.mercato)];
   return {rows, tot, costoTot, pl: tot-costoTot, plPct: costoTot? (tot-costoTot)/costoTot*100:0, sommaTarget, gruppi, unita};
 }
 
@@ -1133,7 +1152,7 @@ function render(){
       <tfoot><tr><td>Totale</td><td></td><td></td><td></td><td>${eur.format(c.tot)}</td><td class="${c.pl>=0?"pos":"neg"}">${signed(c.pl, v=>eur0.format(v))}</td><td class="${c.pl>=0?"pos":"neg"}">${signed(c.plPct, v=>n2.format(v)+" %")}</td><td>${n2.format(c.sommaTarget)} %</td></tr></tfoot>
     </table></div>
     ${draft?`<p class="note">Se cambi un prezzo a mano, viene salvato come quotazione manuale fino al prossimo aggiornamento automatico.</p>`:""}
-    ${c.gruppi.length ? `<p class="note">Blocchi: ${c.gruppi.map(g=>`${esc(g.nome)} (${esc(g.ticker.replace(" + ", " e "))})`).join(", ")}. Ogni blocco ha un solo target, diviso tra i suoi strumenti secondo il valore attuale: dentro il blocco seguono il mercato e non si ribilanciano mai l'uno contro l'altro.</p>` : ""}
+    ${c.gruppi.map(g=>`<p class="note">${esc(g.ticker.replace(" + ", " e "))} hanno un solo target, ${esc(g.nome)}, ${g.mercato ? `diviso tra loro secondo il peso dei loro indici sul mercato (capitalizzazione MSCI World ed MSCI EM IMI del ${new Date(g.dataMercato).toLocaleDateString("it-IT")}, aggiornata ogni giorno con i prezzi): ${g.membri.map(r=>`${esc(r.ticker || shortName(r.nome))} ${n2.format(r.quotaMercato)} %`).join(", ")}.` : `diviso tra loro secondo il valore attuale: seguono il mercato e non si ribilanciano mai l'uno contro l'altro.`}</p>`).join("")}
   </section>
 
   <!--SPLIT-->
@@ -1157,10 +1176,16 @@ function render(){
         if (g) {
           // il blocco prima del suo primo strumento, poi gli strumenti senza target proprio
           const testa = g.membri[0].id !== r.id ? "" : `<div class="row">
-            <div class="name"><span class="sw" style="background:${colorOf(g,cfg)}"></span><div><b>${esc(g.nome)}</b><small>${esc(g.ticker)} · seguono il mercato</small></div></div>
+            <div class="name"><span class="sw" style="background:${colorOf(g,cfg)}"></span><div><b>${esc(g.nome)}</b><small>${esc(g.ticker)} · ${g.mercato ? "divisi come sul mercato" : "seguono il mercato"}</small></div></div>
             <div class="track" aria-hidden="true"><span class="bg"></span><span class="fill" style="width:${g.peso/scalaRighe*100}%;background:${colorOf(g,cfg)}"></span><span class="tgt" style="left:calc(${g.target/scalaRighe*100}% - 1px)"></span></div>
             <div class="pct"><span class="a">${n2.format(g.peso)} %</span><span class="muted">target ${n2.format(g.target)} %</span></div>
-            <div class="st">${chipDi(g)}<div class="chip-sub">${signed(g.diffEur, v=>eur0.format(v))}</div></div>
+            <div class="st">${g.mercato ? `<span class="chip mkt">${signed(g.diff, v=>n2.format(v))} pt</span>` : chipDi(g)}<div class="chip-sub">${signed(g.diffEur, v=>eur0.format(v))}</div></div>
+          </div>`;
+          if (g.mercato) return testa + `<div class="row sub">
+            <div class="name"><span class="sw" style="background:${colorOf(r,cfg)}"></span><div><b>${esc(r.nome)}</b><small>${esc(r.ticker || shortName(r.nome))} · ${n2.format(r.quotaBlocco)} % del blocco, sul mercato ${n2.format(r.quotaMercato)} %</small></div></div>
+            <div class="track" aria-hidden="true"><span class="bg"></span><span class="fill" style="width:${r.peso/scalaRighe*100}%;background:${colorOf(r,cfg)}"></span><span class="tgt" style="left:calc(${r.target/scalaRighe*100}% - 1px)"></span></div>
+            <div class="pct"><span class="a">${n2.format(r.peso)} %</span><span class="muted">target ${n2.format(r.target)} %</span></div>
+            <div class="st">${chipDi(r)}<div class="chip-sub">${signed(r.diffEur, v=>eur0.format(v))}</div></div>
           </div>`;
           return testa + `<div class="row sub">
             <div class="name"><span class="sw" style="background:${colorOf(r,cfg)}"></span><div><b>${esc(r.nome)}</b><small>${esc([r.ticker, CLASSI[r.classe]?.label].filter(Boolean).join(" · "))}</small></div></div>
@@ -1191,7 +1216,7 @@ function render(){
       <div class="rb-controls">
         ${mode==="versamento"
           ? `<label class="field" for="in-versamento">Nuovo versamento <input id="in-versamento" type="number" min="0" step="100" inputmode="decimal" value="${versamento}"> €</label>
-             <span class="note">Solo acquisti: il versamento va prima agli strumenti sotto target, il resto in proporzione ai target.${c.gruppi.length ? ` Quello che va a un blocco si divide tra i suoi strumenti secondo le quote attuali, così il rapporto tra loro non cambia.` : ""}</span>`
+             <span class="note">Solo acquisti: il versamento va prima agli strumenti sotto target, il resto in proporzione ai target.${c.gruppi.some(g=>!g.mercato) ? ` Quello che va a un blocco si divide tra i suoi strumenti secondo le quote attuali, così il rapporto tra loro non cambia.` : ""}</span>`
           : `<span class="note">Compra e vendi per riportare ogni strumento esattamente al target. Le vendite in guadagno generano tasse (26%, o 12,5% sulla quota di titoli di Stato), qui non considerate.</span>`}
       </div>
       <div class="tbl-wrap"><table>
@@ -1206,7 +1231,7 @@ function render(){
               <td>${eur.format(x.r.prezzo)}</td>
               <td class="${cls}">${Math.abs(x.eurDelta)<0.5 ? "—" : signed(x.eurDelta, v=>eur0.format(v))}</td>
               <td class="${cls}">${q===0 ? "—" : (q>0?"+":"−")+Math.abs(q)}</td>
-              <td>${n2.format(dopo)} % <span class="muted">${x.r.blocco == null ? `/ ${n2.format(+x.r.target)} %` : `· ${esc(c.gruppi[x.r.blocco].nome)}`}</span></td>
+              <td>${n2.format(dopo)} % <span class="muted">${x.r.blocco == null || c.gruppi[x.r.blocco].mercato ? `/ ${n2.format(+x.r.target)} %` : `· ${esc(c.gruppi[x.r.blocco].nome)}`}</span></td>
             </tr>`; }).join(""); })()}
         </tbody>
       </table></div>
@@ -3244,6 +3269,7 @@ render();
     try{ localStorage.setItem("pf-mercati", JSON.stringify(mercati)); }catch(_){}
     if (!$("alloc").contains(document.activeElement)) syncAllocForm();
     scheduleAlloc();
+    if (!draft) render();
   }, ()=>{});
   db.doc("portafoglio/prezzi").onSnapshot(s=>{
     if (s.exists){ const d = s.data(); if (d && d.prezzi) prezzi = clone(d); }
