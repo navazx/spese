@@ -1193,6 +1193,7 @@ function htmlReplay(cfg, c){
           <td><input id="rpp-${s.id}" class="sm" data-rpp="${s.id}" type="number" min="0" max="100" step="1" value="${+(rp.pesi || {})[s.id] || 0}"></td></tr>`).join("")}
         </tbody></table></div>
         <p class="note">Quote nel piano: quelle comprate con Replay, perché Fineco calcola i pesi solo su quelle. Peso in Replay: quello che hai impostato adesso.</p>`}
+        <div class="rp-actions"><button class="btn" id="btn-annulla-rp" type="button">Annulla</button><button class="btn primary" id="btn-salva-rp" type="button">Salva modifiche</button></div>
       </div></section>`;
   }
   const st = statoReplay(cfg, c); if (!st) return "";
@@ -3309,8 +3310,8 @@ let draftPrezzi = null;
 const onAppClick = async e=>{
   const id = e.target.closest("button")?.id;
   if (id==="btn-modifica"){ draft = clone(config); draftPrezzi = clone(prezzi); render(); }
-  else if (id==="btn-annulla"){ draft = null; if (draftPrezzi) prezzi = draftPrezzi; draftPrezzi=null; render(); }
-  else if (id==="btn-salva"){ await salva(); }
+  else if (id==="btn-annulla" || id==="btn-annulla-rp"){ draft = null; if (draftPrezzi) prezzi = draftPrezzi; draftPrezzi=null; render(); }
+  else if (id==="btn-salva" || id==="btn-salva-rp"){ await salva(); }
   else if (id==="tab-versamento"||id==="tab-completo"){ mode = id==="tab-versamento"?"versamento":"completo"; render(); }
   else if (id==="btn-rp-registra"){ await registraRata(false); }
   else if (id==="btn-rp-salta"){ await registraRata(true); }
