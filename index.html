@@ -1177,14 +1177,15 @@ function render(){
         const g = r.blocco == null ? null : c.gruppi[r.blocco];
         if (g) {
           // il blocco prima del suo primo strumento, poi gli strumenti senza target proprio
-          const testa = g.membri[0].id !== r.id ? "" : `<div class="row">
+          const testa = g.mercato || g.membri[0].id !== r.id ? "" : `<div class="row">
             <div class="name"><span class="sw" style="background:${colorOf(g,cfg)}"></span><div><b>${esc(g.nome)}</b><small>${esc(g.ticker)} · ${g.mercato ? "divisi come sul mercato" : "seguono il mercato"}</small></div></div>
             <div class="track" aria-hidden="true"><span class="bg"></span><span class="fill" style="width:${g.peso/scalaRighe*100}%;background:${colorOf(g,cfg)}"></span><span class="tgt" style="left:calc(${g.target/scalaRighe*100}% - 1px)"></span></div>
             <div class="pct"><span class="a">${n2.format(g.peso)} %</span><span class="muted">target ${n2.format(g.target)} %</span></div>
             <div class="st">${g.mercato ? `<span class="chip mkt">${signed(g.diff, v=>n2.format(v))} pt</span>` : chipDi(g)}<div class="chip-sub">${signed(g.diffEur, v=>eur0.format(v))}</div></div>
           </div>`;
-          if (g.mercato) return testa + `<div class="row sub">
-            <div class="name"><span class="sw" style="background:${colorOf(r,cfg)}"></span><div><b>${esc(r.nome)}</b><small>${esc(r.ticker || shortName(r.nome))} · ${n2.format(r.quotaBlocco)} % del blocco, sul mercato ${n2.format(r.quotaMercato)} %</small></div></div>
+          // target dal peso di mercato: righe normali, senza la riga del blocco
+          if (g.mercato) return `<div class="row">
+            <div class="name"><span class="sw" style="background:${colorOf(r,cfg)}"></span><div><b>${esc(r.nome)}</b><small>${esc([r.ticker, CLASSI[r.classe]?.label].filter(Boolean).join(" · "))}</small></div></div>
             <div class="track" aria-hidden="true"><span class="bg"></span><span class="fill" style="width:${r.peso/scalaRighe*100}%;background:${colorOf(r,cfg)}"></span><span class="tgt" style="left:calc(${r.target/scalaRighe*100}% - 1px)"></span></div>
             <div class="pct"><span class="a">${n2.format(r.peso)} %</span><span class="muted">target ${n2.format(r.target)} %</span></div>
             <div class="st">${chipDi(r)}<div class="chip-sub">${signed(r.diffEur, v=>eur0.format(v))}</div></div>
