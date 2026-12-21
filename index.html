@@ -101,6 +101,9 @@ section{display:flex;flex-direction:column;gap:14px}
 .chip.ok{background:var(--ok-bg);color:var(--ok)}
 .chip.warn{background:var(--warn-bg);color:var(--warn)}
 .chip-sub{font-size:12px;color:var(--muted);margin-top:3px}
+.chip.mkt{background:var(--sunk);color:var(--muted);font-weight:500}
+.row.sub{padding-left:22px;border-top-style:dashed}
+.row.sub .name b{font-weight:500}
 .legend-line{display:flex;flex-wrap:wrap;gap:6px 18px;font-size:12px;color:var(--muted)}
 .legend-line i{display:inline-block;vertical-align:middle;margin-right:6px}
 @media (max-width:760px){
@@ -929,6 +932,7 @@ html{touch-action:pan-x pan-y;-webkit-text-size-adjust:100%;text-size-adjust:100
 const DEFAULT_CONFIG = {
   soglia: 2,
   sogliaRel: 25,
+  blocchi: [{nome:"Azioni", ids:["swda","eimi"]}],
   strumenti: [
     {id:"swda", nome:"iShares Core MSCI World UCITS ETF USD (Acc)", isin:"IE00B4L5Y983", ticker:"SWDA", classe:"azioni", quantita:0, pmc:0, target:63},
     {id:"eimi", nome:"iShares Core MSCI EM IMI UCITS ETF USD (Acc)", isin:"IE00BKM4GZ66", ticker:"EIMI", classe:"azioni", quantita:0, pmc:0, target:8},
@@ -970,18 +974,56 @@ function colorOf(s){
   return CLASSI[s.classe]?.color ?? "var(--muted)";
 }
 
+// Blocchi: strumenti che seguono il mercato tra loro (SWDA + EIMI). Il blocco ha un solo target,
+// la somma dei target salvati dei suoi strumenti, e lo divide secondo il loro valore attuale:
+// così dentro il blocco non c'è mai niente da ribilanciare, solo il blocco rispetto al resto.
+const blocchiDi = cfg => (cfg.blocchi ?? DEFAULT_CONFIG.blocchi)
+  .map(b=>({...b, ids: b.ids.filter(id=>cfg.strumenti.some(s=>s.id===id))})).filter(b=>b.ids.length > 1);
+const valoreDi = s => (+s.quantita || 0) * (prezzi.prezzi[s.id] ?? s.pmc ?? 0);
+function targetEffettivi(cfg){
+  const t = {};
+  cfg.strumenti.forEach(s=>{ t[s.id] = +s.target || 0; });
+  blocchiDi(cfg).forEach(b=>{
+    const ss = cfg.strumenti.filter(s=>b.ids.includes(s.id));
+    const tb = ss.reduce((a,s)=>a+(+s.target||0),0);
+    const vt = ss.reduce((a,s)=>a+valoreDi(s),0);
+    if (vt > 0) ss.forEach(s=>{ t[s.id] = tb*valoreDi(s)/vt; });
+  });
+  return t;
+}
+// cambiare il target del blocco: i target salvati dei suoi strumenti seguono le quote attuali
+function impostaTargetBlocco(cfg, bi, v){
+  const b = blocchiDi(cfg)[bi]; if (!b) return;
+  const ss = cfg.strumenti.filter(s=>b.ids.includes(s.id));
+  const vt = ss.reduce((a,s)=>a+valoreDi(s),0);
+  const tb = ss.reduce((a,s)=>a+(+s.target||0),0);
+  ss.forEach(s=>{ const q = vt > 0 ? valoreDi(s)/vt : tb > 0 ? (+s.target||0)/tb : 1/ss.length; s.target = Math.round(v*q*100)/100; });
+}
+
 function compute(cfg){
+  const tEff = targetEffettivi(cfg);
+  const blocchi = blocchiDi(cfg);
   const rows = cfg.strumenti.map(s=>{
     const p = prezzi.prezzi[s.id] ?? s.pmc;
     const valore = s.quantita * p;
     const costo = s.quantita * s.pmc;
-    return {...s, prezzo:p, valore, costo, pl:valore-costo, plPct: costo? (valore-costo)/costo*100 : 0};
+    const bi = blocchi.findIndex(b=>b.ids.includes(s.id));
+    return {...s, target: tEff[s.id], blocco: bi < 0 ? null : bi, prezzo:p, valore, costo, pl:valore-costo, plPct: costo? (valore-costo)/costo*100 : 0};
   });
   const tot = rows.reduce((a,r)=>a+r.valore,0);
   const costoTot = rows.reduce((a,r)=>a+r.costo,0);
   rows.forEach(r=>{ r.peso = tot? r.valore/tot*100 : 0; r.diff = r.peso - r.target; r.diffEur = (r.peso - r.target)/100*tot; });
   const sommaTarget = rows.reduce((a,r)=>a+(+r.target||0),0);
-  return {rows, tot, costoTot, pl: tot-costoTot, plPct: costoTot? (tot-costoTot)/costoTot*100:0, sommaTarget};
+  // il blocco come una riga sola: è lui che si confronta con il target e con la soglia
+  const gruppi = blocchi.map((b,bi)=>{
+    const rs = rows.filter(r=>r.blocco === bi);
+    const peso = rs.reduce((a,r)=>a+r.peso,0), target = rs.reduce((a,r)=>a+r.target,0), valore = rs.reduce((a,r)=>a+r.valore,0);
+    rs.forEach(r=>{ r.quotaBlocco = valore ? r.valore/valore*100 : 0; });
+    return {bi, nome:b.nome, ticker:rs.map(r=>r.ticker || shortName(r.nome)).join(" + "), classe:rs[0].classe, membri:rs, peso, target, valore, diff: peso-target, diffEur:(peso-target)/100*tot};
+  });
+  // unità da controllare: gli strumenti fuori dai blocchi e i blocchi
+  const unita = [...rows.filter(r=>r.blocco == null), ...gruppi];
+  return {rows, tot, costoTot, pl: tot-costoTot, plPct: costoTot? (tot-costoTot)/costoTot*100:0, sommaTarget, gruppi, unita};
 }
 
 function freshness(){
@@ -1027,9 +1069,13 @@ function render(){
   const f = freshness();
   const soglia = +cfg.soglia || 0;
   const maxScale = Math.max(...c.rows.map(r=>Math.max(r.peso, r.target)), 1) * 1.08;
-  const peggiore = [...c.rows].sort((a,b)=>Math.abs(b.diff)-Math.abs(a.diff))[0];
+  const peggiore = [...c.unita].sort((a,b)=>Math.abs(b.diff)-Math.abs(a.diff))[0];
   const sogliaRel = sogliaRelDi(cfg);
-  const fuori = c.rows.filter(r=>fuoriSoglia(r, cfg)).length;
+  const fuori = c.unita.filter(r=>fuoriSoglia(r, cfg)).length;
+  const scalaRighe = Math.max(maxScale, ...c.gruppi.map(g=>Math.max(g.peso, g.target)*1.08));
+  const chipDi = r => fuoriSoglia(r, cfg)
+    ? `<span class="chip warn">${r.diff>0?"▲ Sopra":"▼ Sotto"} ${signed(r.diff, v=>n2.format(v))} pt</span>`
+    : `<span class="chip ok">In linea</span>`;
 
   const perClasse = Object.keys(CLASSI).map(k=>{
     const rs = c.rows.filter(r=>r.classe===k);
@@ -1056,7 +1102,7 @@ function render(){
   <div class="kpis">
     <div class="kpi"><span class="eyebrow">Valore totale</span><span class="v">${eur.format(c.tot)}</span><span class="s">Investiti ${eur0.format(c.costoTot)}</span></div>
     <div class="kpi"><span class="eyebrow">Guadagno / perdita</span><span class="v ${c.pl>=0?"pos":"neg"}">${signed(c.pl, v=>eur0.format(v))}</span><span class="s ${c.pl>=0?"pos":"neg"}">${signed(c.plPct, v=>n2.format(v)+" %")}</span></div>
-    <div class="kpi"><span class="eyebrow">Fuori soglia</span><span class="v">${fuori} su ${c.rows.length}</span><span class="s">Soglia ±${n2.format(soglia)} punti${sogliaRel > 0 ? ` o ±${n2.format(sogliaRel)} % del target` : ""}</span></div>
+    <div class="kpi"><span class="eyebrow">Fuori soglia</span><span class="v">${fuori} su ${c.unita.length}</span><span class="s">Soglia ±${n2.format(soglia)} punti${sogliaRel > 0 ? ` o ±${n2.format(sogliaRel)} % del target` : ""}</span></div>
     <div class="kpi"><span class="eyebrow">Scostamento maggiore</span><span class="v">${signed(peggiore.diff, v=>n2.format(v)+" pt")}</span><span class="s" title="${esc(peggiore.nome)}">${esc(peggiore.ticker || shortName(peggiore.nome))} · ${signed(peggiore.diffEur, v=>eur0.format(v))}</span></div>
   </div>
 
@@ -1075,12 +1121,19 @@ function render(){
           <td>${eur.format(r.valore)}</td>
           <td class="${r.pl>=0?"pos":"neg"}">${signed(r.pl, v=>eur0.format(v))}</td>
           <td class="${r.pl>=0?"pos":"neg"}">${signed(r.plPct, v=>n2.format(v)+" %")}</td>
-          <td>${draft?`<input id="t-${r.id}" class="sm" data-i="${i}" data-k="target" type="number" step="0.5" min="0" max="100" value="${r.target}">`:n2.format(+r.target)+" %"}</td>
+          <td>${(()=>{
+            if (r.blocco == null) return draft?`<input id="t-${r.id}" class="sm" data-i="${i}" data-k="target" type="number" step="0.5" min="0" max="100" value="${r.target}">`:n2.format(+r.target)+" %";
+            const g = c.gruppi[r.blocco];
+            if (g.membri[0].id !== r.id) return `<span class="muted">nel blocco</span>`;
+            const tb = Math.round(g.target*100)/100;
+            return (draft?`<input id="tb-${r.blocco}" class="sm" data-blocco="${r.blocco}" type="number" step="0.5" min="0" max="100" value="${tb}">`:n2.format(tb)+" %")+` <span class="muted">${esc(g.nome)}</span>`;
+          })()}</td>
         </tr>`).join("")}
       </tbody>
       <tfoot><tr><td>Totale</td><td></td><td></td><td></td><td>${eur.format(c.tot)}</td><td class="${c.pl>=0?"pos":"neg"}">${signed(c.pl, v=>eur0.format(v))}</td><td class="${c.pl>=0?"pos":"neg"}">${signed(c.plPct, v=>n2.format(v)+" %")}</td><td>${n2.format(c.sommaTarget)} %</td></tr></tfoot>
     </table></div>
     ${draft?`<p class="note">Se cambi un prezzo a mano, viene salvato come quotazione manuale fino al prossimo aggiornamento automatico.</p>`:""}
+    ${c.gruppi.map(g=>`<p class="note">${esc(g.ticker)} sono un blocco unico "${esc(g.nome)}": un solo target, diviso tra loro secondo il valore attuale. Seguono il mercato tra loro, quindi non vanno mai ribilanciati l'uno contro l'altro.</p>`).join("")}
   </section>
 
   <!--SPLIT-->
@@ -1100,15 +1153,27 @@ function render(){
 
     <div class="panel rows">
       ${c.rows.map(r=>{
-        const out = fuoriSoglia(r, cfg);
-        const chip = out
-          ? `<span class="chip warn">${r.diff>0?"▲ Sopra":"▼ Sotto"} ${signed(r.diff, v=>n2.format(v))} pt</span>`
-          : `<span class="chip ok">In linea</span>`;
+        const g = r.blocco == null ? null : c.gruppi[r.blocco];
+        if (g) {
+          // il blocco prima del suo primo strumento, poi gli strumenti senza target proprio
+          const testa = g.membri[0].id !== r.id ? "" : `<div class="row">
+            <div class="name"><span class="sw" style="background:${colorOf(g,cfg)}"></span><div><b>${esc(g.nome)}</b><small>${esc(g.ticker)} · seguono il mercato</small></div></div>
+            <div class="track" aria-hidden="true"><span class="bg"></span><span class="fill" style="width:${g.peso/scalaRighe*100}%;background:${colorOf(g,cfg)}"></span><span class="tgt" style="left:calc(${g.target/scalaRighe*100}% - 1px)"></span></div>
+            <div class="pct"><span class="a">${n2.format(g.peso)} %</span><span class="muted">target ${n2.format(g.target)} %</span></div>
+            <div class="st">${chipDi(g)}<div class="chip-sub">${signed(g.diffEur, v=>eur0.format(v))}</div></div>
+          </div>`;
+          return testa + `<div class="row sub">
+            <div class="name"><span class="sw" style="background:${colorOf(r,cfg)}"></span><div><b>${esc(r.nome)}</b><small>${esc([r.ticker, CLASSI[r.classe]?.label].filter(Boolean).join(" · "))}</small></div></div>
+            <div class="track" aria-hidden="true"><span class="bg"></span><span class="fill" style="width:${r.peso/scalaRighe*100}%;background:${colorOf(r,cfg)}"></span></div>
+            <div class="pct"><span class="a">${n2.format(r.peso)} %</span><span class="muted">${n2.format(r.quotaBlocco)} % del blocco</span></div>
+            <div class="st"><span class="chip mkt">Segue il mercato</span></div>
+          </div>`;
+        }
         return `<div class="row">
           <div class="name"><span class="sw" style="background:${colorOf(r,cfg)}"></span><div><b>${esc(r.nome)}</b><small>${esc([r.ticker, CLASSI[r.classe]?.label].filter(Boolean).join(" · "))}</small></div></div>
-          <div class="track" aria-hidden="true"><span class="bg"></span><span class="fill" style="width:${r.peso/maxScale*100}%;background:${colorOf(r,cfg)}"></span><span class="tgt" style="left:calc(${(+r.target)/maxScale*100}% - 1px)"></span></div>
+          <div class="track" aria-hidden="true"><span class="bg"></span><span class="fill" style="width:${r.peso/scalaRighe*100}%;background:${colorOf(r,cfg)}"></span><span class="tgt" style="left:calc(${(+r.target)/scalaRighe*100}% - 1px)"></span></div>
           <div class="pct"><span class="a">${n2.format(r.peso)} %</span><span class="muted">target ${n2.format(+r.target)} %</span></div>
-          <div class="st">${chip}<div class="chip-sub">${signed(r.diffEur, v=>eur0.format(v))}</div></div>
+          <div class="st">${chipDi(r)}<div class="chip-sub">${signed(r.diffEur, v=>eur0.format(v))}</div></div>
         </div>`;
       }).join("")}
     </div>
@@ -1126,7 +1191,7 @@ function render(){
       <div class="rb-controls">
         ${mode==="versamento"
           ? `<label class="field" for="in-versamento">Nuovo versamento <input id="in-versamento" type="number" min="0" step="100" inputmode="decimal" value="${versamento}"> €</label>
-             <span class="note">Solo acquisti: il versamento va prima agli strumenti sotto target, il resto in proporzione ai target.</span>`
+             <span class="note">Solo acquisti: il versamento va prima agli strumenti sotto target, il resto in proporzione ai target.${c.gruppi.length ? ` ${c.gruppi.map(g=>`Quello che va al blocco ${esc(g.nome)} si divide secondo le quote attuali, così il rapporto tra ${esc(g.ticker.replace(" + ", " e "))} non cambia.`).join(" ")}` : ""}</span>`
           : `<span class="note">Compra e vendi per riportare ogni strumento esattamente al target. Le vendite in guadagno generano tasse (26%, o 12,5% sulla quota di titoli di Stato), qui non considerate.</span>`}
       </div>
       <div class="tbl-wrap"><table>
@@ -1141,7 +1206,7 @@ function render(){
               <td>${eur.format(x.r.prezzo)}</td>
               <td class="${cls}">${Math.abs(x.eurDelta)<0.5 ? "—" : signed(x.eurDelta, v=>eur0.format(v))}</td>
               <td class="${cls}">${q===0 ? "—" : (q>0?"+":"−")+Math.abs(q)}</td>
-              <td>${n2.format(dopo)} % <span class="muted">/ ${n2.format(+x.r.target)} %</span></td>
+              <td>${n2.format(dopo)} % <span class="muted">${x.r.blocco == null ? `/ ${n2.format(+x.r.target)} %` : `· ${esc(c.gruppi[x.r.blocco].nome)}`}</span></td>
             </tr>`; }).join(""); })()}
         </tbody>
       </table></div>
@@ -1525,7 +1590,8 @@ function migraAlloc(a){
 // Pesi della parte rischiosa presi dai target: SWDA diviso tra USA ed ex-USA, EIMI emergenti, cripto tutte insieme
 function pesiDaTarget(){
   const cfg = draft || config;
-  const t = id => +cfg.strumenti.find(s=>s.id===id)?.target || 0;
+  const tEff = targetEffettivi(cfg);
+  const t = id => tEff[id] || 0;
   const tw = t("swda"), te = t("eimi");
   const tc = cfg.strumenti.filter(s=>s.classe === "cripto").reduce((s,x)=>s + (+x.target||0), 0);
   const tot = tw + te + tc;
@@ -3041,6 +3107,7 @@ const onAppInput = e=>{
   if (!draft) return;
   if (el.id==="in-soglia"){ draft.soglia = +el.value || 0; }
   else if (el.id==="in-soglia-rel"){ draft.sogliaRel = +el.value || 0; }
+  else if (el.dataset.blocco != null){ impostaTargetBlocco(draft, +el.dataset.blocco, el.value===""? 0 : +el.value); }
   else if (el.dataset.k){
     const s = draft.strumenti[+el.dataset.i];
     const v = el.value===""? 0 : +el.value;
