@@ -1143,6 +1143,8 @@ function render(){
           <td>${(()=>{
             if (r.blocco == null) return draft?`<input id="t-${r.id}" class="sm" data-i="${i}" data-k="target" type="number" step="0.5" min="0" max="100" value="${r.target}">`:n2.format(+r.target)+" %";
             const g = c.gruppi[r.blocco];
+            // fuori dalla modifica: il target di ogni strumento, preso dal peso di mercato
+            if (!draft && g.mercato) return n2.format(r.target)+` % <span class="muted">mercato</span>`;
             if (g.membri[0].id !== r.id) return `<span class="muted">nel blocco</span>`;
             const tb = Math.round(g.target*100)/100;
             return (draft?`<input id="tb-${r.blocco}" class="sm" data-blocco="${r.blocco}" type="number" step="0.5" min="0" max="100" value="${tb}">`:n2.format(tb)+" %")+` <span class="muted">${esc(g.nome)}</span>`;
