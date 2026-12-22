@@ -2622,7 +2622,7 @@ $("sp-file").addEventListener("change", async e=>{
 // ---- fondo pensione o ETF ----
 // Confronto a parità di spesa netta: nel fondo versi V e ti torna la deduzione R; negli ETF investi V − R.
 const FP_DEFAULT = {reddito:30000, redditoEsempio:true, addiz:2, vers:1000, datore:0, etaRitiro:67, gia:0, rend:6, isc:0.86, ter:0.2, tassa:20};
-const LIMITE_DED = 5164.57, TASSA_ETF = 0.26;
+const LIMITE_DED = 5300, TASSA_ETF = 0.26;   // limite di deducibilità dal 2026 (legge 199/2025), prima 5.164,57
 let fp = clone(FP_DEFAULT);
 try { const s = localStorage.getItem("pf-fp"); if (s) fp = {...clone(FP_DEFAULT), ...JSON.parse(s)}; } catch(e){}
 let fpSaveT = null, fpDirty = false, fpT = 0;
